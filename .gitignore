@@ -6,3 +6,9 @@ hone-relay
 hone-relay-local
 hone-relay-test
 node_modules/
+
+# Perry build-cache dirs
+.perry/
+.perry-cache/
+src/.perry/
+src/.perry-cache/

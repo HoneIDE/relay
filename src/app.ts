@@ -53,6 +53,15 @@ const auth = new RelayAuth();
 const rateLimiter = new RateLimiter();
 const hub = new WsHub(rooms, buffer, auth, rateLimiter);
 
+// Explicit opt-in required to run with no auth secret configured (dev only).
+// Without a secret AND without this flag, the relay fails closed and rejects all joins.
+const allowInsecure = (process.env['HONE_RELAY_ALLOW_INSECURE'] === '1') || (fileValues['allow.insecure'] === '1');
+
+// Per-connection message-flood guard (keyed by wsId, since the Perry ws handle
+// does not expose a remote IP). Generous cap — only trips on pathological floods;
+// over-limit messages are dropped, the connection is not closed.
+const msgFloodLimiter = new RateLimiter(600, 60_000);
+
 // ---------------------------------------------------------------------------
 // State
 // ---------------------------------------------------------------------------
@@ -150,6 +159,33 @@ function validateToken(token: string): number {
   return userId;
 }
 
+/**
+ * Extract the deviceId bound into a token payload.
+ * Token format: `userId:deviceId:timestamp.hash`.
+ * Returns the deviceId string or '' if the token is malformed.
+ * The caller must have already passed `validateToken(token) > 0`.
+ */
+function extractTokenDeviceId(token: string): string {
+  if (token.length < 3) return '';
+  let lastDot = -1;
+  for (let i = token.length - 1; i >= 0; i--) {
+    if (token.charCodeAt(i) === 46) { lastDot = i; break; }
+  }
+  if (lastDot < 1) return '';
+  const payload = token.slice(0, lastDot);
+  let firstColon = -1;
+  for (let i = 0; i < payload.length; i++) {
+    if (payload.charCodeAt(i) === 58) { firstColon = i; break; }
+  }
+  if (firstColon < 1) return '';
+  let secondColon = -1;
+  for (let i = firstColon + 1; i < payload.length; i++) {
+    if (payload.charCodeAt(i) === 58) { secondColon = i; break; }
+  }
+  if (secondColon <= firstColon) return '';
+  return payload.slice(firstColon + 1, secondColon);
+}
+
 function allocSlot(theWsId: number, deviceId: string, roomId: string): void {
   let slot = -1;
   if (freeSlots.length > 0) {
@@ -241,6 +277,7 @@ function cleanupPeriodic(): void {
   buffer.purge();
   auth.cleanExpired();
   rateLimiter.cleanup();
+  msgFloodLimiter.cleanup();
   // Purge deltas older than 30 days, rooms inactive for 90 days
   purgeOldDeltas(30 * 24 * 60 * 60 * 1000, 90 * 24 * 60 * 60 * 1000);
 }
@@ -275,6 +312,9 @@ function onWsMessage(ws: any, data: any): void {
   const wsId = Number(ws);
   if (!wsJoined.has(wsId)) return;
   const joined = wsJoined.get(wsId) as number;
+
+  // Drop messages from a connection that is flooding (pathological rate only).
+  if (!msgFloodLimiter.allow(String(wsId))) return;
 
   const msg = String(data);
 
@@ -354,6 +394,17 @@ function onWsMessage(ws: any, data: any): void {
       }
     }
 
+    // Fail closed: if no auth secret is configured, reject every join unless the
+    // operator has explicitly opted into insecure mode. Previously an unset secret
+    // silently disabled all authentication (the shipped example config had no
+    // auth.secret line), so any client could join any room as any device.
+    if (config.authSecret.length === 0 && !allowInsecure) {
+      sendToClient(wsId, '{"error":"' + t('Relay not configured for authentication') + '"}');
+      closeClient(wsId);
+      wsJoined.delete(wsId);
+      return;
+    }
+
     // Validate auth token (if auth is configured)
     if (config.authSecret.length > 0) {
       if (theToken.length === 0) {
@@ -369,6 +420,16 @@ function onWsMessage(ws: any, data: any): void {
         wsJoined.delete(wsId);
         return;
       }
+      // The join message claims a device ID — must match the one signed into the token.
+      // Without this, anyone with a valid token could pose as a different device on join,
+      // poisoning slotDeviceIdMap and bypassing the per-message sender check below.
+      const tokenDeviceId = extractTokenDeviceId(theToken);
+      if (tokenDeviceId.length === 0 || tokenDeviceId !== theDevice) {
+        sendToClient(wsId, '{"error":"' + t('Device mismatch') + '"}');
+        closeClient(wsId);
+        wsJoined.delete(wsId);
+        return;
+      }
       console.log('Auth OK: userId=' + String(tokenUserId) + ' device=' + theDevice);
     }
 
@@ -377,6 +438,16 @@ function onWsMessage(ws: any, data: any): void {
     const currentCount = roomMemberCount.get(rHash) || 0;
     if (currentCount >= config.maxClientsPerRoom) {
       sendToClient(wsId, '{"error":"' + t('Room full') + '"}');
+      closeClient(wsId);
+      wsJoined.delete(wsId);
+      return;
+    }
+
+    // Enforce the global room cap on the live join path (the RoomManager.joinRoom
+    // check is only wired into the unused hub path). A brand-new room is one this
+    // server has no member count for yet; reject if we're already at capacity.
+    if (currentCount === 0 && roomMemberCount.size >= config.maxRooms) {
+      sendToClient(wsId, '{"error":"' + t('Server at room capacity') + '"}');
       closeClient(wsId);
       wsJoined.delete(wsId);
       return;
@@ -505,21 +576,16 @@ function onWsMessage(ws: any, data: any): void {
   if (eFrom.length > 128) { return; }
   if (eTo.length > 128) { return; }
 
-  // Log sender device (soft check — don't block routing on mismatch since
-  // Perry slot reuse can cause stale device ID mappings)
+  // Hard sender check: the message's "from" must match the device ID this slot
+  // joined under. allocSlot() refreshes the mapping on every join (including
+  // when a slot is recycled), so the mapping reflects the current connection.
+  // Mismatches indicate the client is trying to spoof another device's identity
+  // and the message is dropped silently.
   const senderDeviceId = slotDeviceIdMap.get(slot) || '';
-  if (senderDeviceId.length > 0 && eFrom.length > 0 && senderDeviceId.length === eFrom.length) {
-    let fromMatch = 1;
-    for (let i = 0; i < eFrom.length; i++) {
-      if (eFrom.charCodeAt(i) !== senderDeviceId.charCodeAt(i)) {
-        fromMatch = 0;
-        break;
-      }
-    }
-    if (fromMatch !== 1) {
-      // Update slot device ID to the actual sender
-      slotDeviceIdMap.set(slot, eFrom);
-    }
+  if (senderDeviceId.length === 0) return;
+  if (eFrom.length !== senderDeviceId.length) return;
+  for (let i = 0; i < eFrom.length; i++) {
+    if (eFrom.charCodeAt(i) !== senderDeviceId.charCodeAt(i)) return;
   }
 
   // Verify room matches
@@ -704,5 +770,12 @@ function onHttpListen(err: any): void {
     console.log('HTTP server error');
   } else {
     console.log('HTTP health on port ' + String(config.port));
+    if (config.authSecret.length === 0) {
+      if (allowInsecure) {
+        console.log('WARNING: relay running WITHOUT authentication (HONE_RELAY_ALLOW_INSECURE=1). Do not use in production.');
+      } else {
+        console.log('SECURITY: no auth.secret configured — all room joins will be REJECTED. Set auth.secret in relay.conf (or HONE_RELAY_ALLOW_INSECURE=1 for local dev).');
+      }
+    }
   }
 }

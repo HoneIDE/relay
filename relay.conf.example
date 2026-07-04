@@ -7,3 +7,9 @@ sqlite.path=./relay.db
 max.rooms=1000
 max.clients.per.room=10
 buffer.ttl.seconds=60
+
+# REQUIRED for production. Must match hone-auth's AUTH_SECRET so relay can validate
+# device tokens. If left empty, the relay fails closed and rejects ALL room joins
+# unless you explicitly set allow.insecure=1 (local dev only).
+auth.secret=
+# allow.insecure=1
